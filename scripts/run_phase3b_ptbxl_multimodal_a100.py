@@ -40,14 +40,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from rareshift.controllers import build_default_controllers
+from rareshift.controllers import build_all_controllers
 from rareshift.datasets import load_ptbxl_clinical
 from rareshift.leakage import make_chronological_split
 from rareshift.metrics import (
-    evaluate_controller_trajectory,
+    evaluate_conformal_stream,
     evaluate_probabilistic_predictions,
 )
-from rareshift.models_tabular import train_tabular_zoo
+from rareshift.models_tabular import train_and_predict_tabular_zoo
 
 SEEDS = [42, 101, 202, 303, 404]
 
@@ -539,7 +539,7 @@ def main() -> None:
 
     # 1. Also compute clean clinical Tabular GBDT zoo on exact same split for direct comparison + meta-fusion
     print("[ptbxl-mm] Training clinical tabular GBDT zoo for exact unimodal baseline...", flush=True)
-    tab_zoo = train_tabular_zoo(
+    tab_zoo = train_and_predict_tabular_zoo(
         X_train=X_tab_clean[sp.train_idx],
         y_train=y_tr,
         X_cal=X_tab_clean[sp.cal_idx],
@@ -548,11 +548,10 @@ def main() -> None:
         seed=42,
     )
     tab_metrics = {
-        name: evaluate_probabilistic_predictions(y_te, res.test_probs)
-        for name, res in tab_zoo.items()
+        name: evaluate_probabilistic_predictions(y_te, p_te)
+        for name, (_, p_te) in tab_zoo.items()
     }
-    p_tab_ca = tab_zoo["CalibratedFusion-Tab"].cal_probs
-    p_tab_te = tab_zoo["CalibratedFusion-Tab"].test_probs
+    p_tab_ca, p_tab_te = tab_zoo["CalibratedFusion-Tab"]
     print(
         f"  [Clinical-TabOnly] CalibratedFusion-Tab | AUROC={tab_metrics['CalibratedFusion-Tab']['auroc']:.4f} "
         f"| PR-AUC={tab_metrics['CalibratedFusion-Tab']['pr_auc']:.4f} | Brier={tab_metrics['CalibratedFusion-Tab']['brier']:.4f}",
@@ -652,6 +651,7 @@ def main() -> None:
     # 4. Run ALL 14 Conformal / Delay-Aware Risk Controllers on BOTH Clinical-TabOnly AND MM-MetaFusion!
     print("[ptbxl-mm] Evaluating all 14 conformal controllers across modalities and delays...", flush=True)
     alpha = 0.10
+    all_ctrls = build_all_controllers()
     conformal_by_modality: Dict[str, object] = {}
     for mod_name, (p_c, p_t) in [
         ("Clinical-TabOnly", (p_tab_ca, p_tab_te)),
@@ -659,35 +659,32 @@ def main() -> None:
         ("MM-GatedFusion", (p_mm_ca, p_mm_te)),
         ("MM-MetaFusion", (p_fusion_ca, p_fusion_te)),
     ]:
-        # Default operational delay tau=5
-        ctrls = build_default_controllers(alpha=alpha, delay=5)
         mod_res = {}
-        for cname, ctrl in ctrls.items():
-            traj = ctrl.run(1.0 - p_c, y_ca, 1.0 - p_t, y_te)
-            mod_res[cname] = evaluate_controller_trajectory(traj, alpha=alpha, fn_cost=10.0, fp_cost=1.0)
+        for ctrl in all_ctrls:
+            res = ctrl.run_stream(p_c, y_ca, p_t, y_te, alpha=alpha, delay=5)
+            mod_res[ctrl.name] = evaluate_conformal_stream(y_te, res)
         conformal_by_modality[mod_name] = mod_res
 
     # Delay sweep & stochastic delay on MM-MetaFusion
     rng = np.random.default_rng(2026)
     delay_sweep: Dict[str, object] = {}
     for d in [0, 1, 5, 10, 20]:
-        ctrls_d = build_default_controllers(alpha=alpha, delay=d)
         delay_sweep[f"tau_{d}"] = {
-            cname: evaluate_controller_trajectory(
-                ctrl.run(1.0 - p_fusion_ca, y_ca, 1.0 - p_fusion_te, y_te),
-                alpha=alpha,
+            ctrl.name: evaluate_conformal_stream(
+                y_te,
+                ctrl.run_stream(p_fusion_ca, y_ca, p_fusion_te, y_te, alpha=alpha, delay=d),
             )
-            for cname, ctrl in ctrls_d.items()
+            for ctrl in all_ctrls
         }
     stoch_sched = rng.integers(0, 11, size=len(y_te))
-    ctrls_st = build_default_controllers(alpha=alpha, delay=10)
-    delay_sweep["stochastic_0_10"] = {
-        cname: evaluate_controller_trajectory(
-            ctrl.run(1.0 - p_fusion_ca, y_ca, 1.0 - p_fusion_te, y_te, delay_schedule=stoch_sched),
-            alpha=alpha,
-        )
-        for cname, ctrl in ctrls_st.items()
-    }
+    delay_sweep["stochastic_0_10"] = {}
+    for ctrl in all_ctrls:
+        if hasattr(ctrl, "run_stream"):
+            try:
+                r_st = ctrl.run_stream(p_fusion_ca, y_ca, p_fusion_te, y_te, alpha=alpha, delay_schedule=stoch_sched)
+            except TypeError:
+                r_st = ctrl.run_stream(p_fusion_ca, y_ca, p_fusion_te, y_te, alpha=alpha, delay=10)
+            delay_sweep["stochastic_0_10"][ctrl.name] = evaluate_conformal_stream(y_te, r_st)
 
     summary = {
         "device": dev_name,
