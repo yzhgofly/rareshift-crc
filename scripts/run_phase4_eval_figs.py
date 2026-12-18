@@ -484,6 +484,8 @@ def main() -> None:
         "Marginal-ACI",
         "Conformal-PID (Marginal)",
         "Minority-ACI (Naive)",
+        "Interleaved-Delay-ACI",
+        "AgACI-Minority",
         "DtACI-Minority",
         "DARC-PID (Ours)",
     ]
@@ -497,6 +499,55 @@ def main() -> None:
     friedman_cost50 = friedman_nemenyi_summary(np.asarray(rows_cost50), main_methods, lower_is_better=True)
     friedman_fnr_exc = friedman_nemenyi_summary(np.asarray(rows_fnr_exc), main_methods, lower_is_better=True)
 
+    # Extra Reviewer-Proofing Audits: Stochastic Time-Varying Delay, Hyperparameter Robustness, & Per-Step Latency
+    from rareshift.controllers import DARCPIDController
+    rng_st = np.random.default_rng(2026)
+    stochastic_delay_res: Dict[str, dict] = {}
+    latency_us: Dict[str, float] = {}
+    hparam_grid: Dict[str, dict] = {}
+
+    for key in ok_keys:
+        tab_path = p12_dir / "oot_tabular" / f"{key}_tabular_oot.npz"
+        deep_path = p3_dir / "oot_deep" / f"{key}_deep_oot.npz"
+        if not tab_path.exists():
+            continue
+        tab_npz = np.load(tab_path)
+        y_ca, y_te = tab_npz["y_cal"], tab_npz["y_test"]
+        if deep_path.exists():
+            fus_cal, fus_test, _ = _fuse_tabular_and_deep(tab_npz, np.load(deep_path))
+        else:
+            fus_cal, fus_test = tab_npz["CalibratedFusion_Tab_cal"], tab_npz["CalibratedFusion_Tab_test"]
+
+        tau_max = max(int(manifest[key]["default_delay"]) * 2, 2)
+        d_sched = rng_st.integers(0, tau_max + 1, size=len(y_te))
+        t_lat = time.perf_counter()
+        res_st = DARCPIDController().run_stream(fus_cal[0], y_ca, fus_test[0], y_te, alpha=0.10, delay_schedule=d_sched)
+        dt_s = time.perf_counter() - t_lat
+        latency_us[key] = float(dt_s * 1e6 / max(len(y_te), 1))
+        m_st = evaluate_conformal_stream(y_te, res_st)
+        n_pos_te = max(int(np.sum(y_te == 1)), 1)
+        b_tot = float(res_st.meta["b_total"])
+        thm2_bnd = (1.0 + b_tot) / (0.05 * n_pos_te) + (2.0 * tau_max + 1.0) / n_pos_te
+        stochastic_delay_res[key] = {
+            "tau_max": int(tau_max),
+            "fnr": float(m_st["fnr"]),
+            "abs_gap": float(abs(m_st["fnr"] - 0.10)),
+            "thm2_bound": float(thm2_bnd),
+            "bound_satisfied": bool(abs(m_st["fnr"] - 0.10) <= thm2_bnd + 1e-12),
+            "alarm_rate": float(m_st["alarm_rate"]),
+            "cost_r50": float(m_st["cost_r50"]),
+        }
+
+        # Hyperparameter grid on representative high-drift domains
+        if key in ("cmapss_fd002", "elliptic_btc", "ptbxl_ecg"):
+            hparam_grid[key] = {}
+            def_d = int(manifest[key]["default_delay"])
+            for g0 in (0.02, 0.05, 0.10):
+                for bd in (0.04, 0.08, 0.12):
+                    r_hp = DARCPIDController(gamma0=g0, b_drift=bd).run_stream(fus_cal[0], y_ca, fus_test[0], y_te, alpha=0.10, delay=def_d)
+                    m_hp = evaluate_conformal_stream(y_te, r_hp)
+                    hparam_grid[key][f"g{g0}_b{bd}"] = {"fnr": float(m_hp["fnr"]), "cost_r50": float(m_hp["cost_r50"]), "alarm_rate": float(m_hp["alarm_rate"])}
+
     master_out = {
         "n_domains": len(master_conf),
         "domains": list(master_conf.keys()),
@@ -504,6 +555,9 @@ def main() -> None:
         "conformal": master_conf,
         "friedman_cost_r50": friedman_cost50,
         "friedman_fnr_excess": friedman_fnr_exc,
+        "stochastic_delay": stochastic_delay_res,
+        "latency_us_per_step": latency_us,
+        "hparam_robustness": hparam_grid,
         "elapsed_sec": round(time.time() - t0, 2),
     }
     (out_dir / "phase4_master_results.json").write_text(json.dumps(master_out, indent=2), encoding="utf-8")

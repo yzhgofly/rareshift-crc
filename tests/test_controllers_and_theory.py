@@ -49,13 +49,19 @@ def test_all_controllers_and_friedman_pipeline() -> None:
     test_p = np.clip(np.where(test_y == 1, rng.beta(2, 3, 800), rng.beta(1, 9, 800)), 1e-4, 1 - 1e-4)
 
     ctrls = build_all_controllers(include_ablations=True)
-    assert len(ctrls) == 12
+    assert len(ctrls) == 14
     for ctrl in ctrls:
         res = ctrl.run_stream(cal_p, cal_y, test_p, test_y, alpha=0.10, delay=5)
         metrics = evaluate_conformal_stream(test_y, res)
         assert 0.0 <= metrics["fnr"] <= 1.0
         assert 0.0 <= metrics["alarm_rate"] <= 1.0
         assert metrics["cost_r20"] >= 0.0
+
+    # Also test stochastic time-varying bounded delay 0 <= tau_t <= 10
+    d_sched = rng.integers(0, 11, size=len(test_y))
+    res_st = DARCPIDController().run_stream(cal_p, cal_y, test_p, test_y, alpha=0.10, delay_schedule=d_sched)
+    assert res_st.delay <= 10
+    assert 0.0 <= evaluate_conformal_stream(test_y, res_st)["fnr"] <= 1.0
 
     # Friedman + Nemenyi sanity check
     mat = rng.random((6, 4))

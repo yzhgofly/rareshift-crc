@@ -596,9 +596,26 @@ class DARCPIDController(BaseConformalController):
         alpha: float = 0.10,
         alpha0: float = 0.15,
         delay: int = 0,
+        delay_schedule: Optional[np.ndarray] = None,
     ) -> ConformalResult:
         T = len(test_probs)
         K = len(self.gammas)
+
+        # Build exact arrival buckets U_t^+ supporting arbitrary bounded time-varying delay 0 <= tau_s <= tau_max
+        arrivals: List[List[int]] = [[] for _ in range(T)]
+        if delay_schedule is not None:
+            ds_arr = np.asarray(delay_schedule, dtype=np.int64)
+            tau_max = int(np.max(ds_arr)) if len(ds_arr) > 0 else 0
+            for s in range(T):
+                arr_t = s + int(ds_arr[s]) + 1
+                if arr_t < T:
+                    arrivals[arr_t].append(s)
+        else:
+            tau_max = int(delay)
+            for s in range(T):
+                arr_t = s + tau_max + 1
+                if arr_t < T:
+                    arrivals[arr_t].append(s)
 
         pos_q = _CachedQuantileBuffer(1.0 - cal_probs[cal_labels == 1], maxlen=self.window, rho=self.rho_mem, refresh_every=1)
         neg_q = _CachedQuantileBuffer(cal_probs[cal_labels == 0], maxlen=400, rho=self.rho_mem, refresh_every=16)
@@ -622,15 +639,14 @@ class DARCPIDController(BaseConformalController):
         alpha1_trace = np.zeros(T, dtype=np.float64)
 
         b_total = self.b_drift + self.b_inflight + self.b_hedge
-        pending_probs: deque[float] = deque(maxlen=max(delay, 1))
+        pending_probs: deque[float] = deque(maxlen=max(tau_max, 1))
         pending_sum = 0.0
         drift_sum_abs = 0.0
         inflight_sum = 0.0
         hedge_sum_abs = 0.0
 
         for t in range(T):
-            rev_idx = t - delay - 1
-            if rev_idx >= 0:
+            for rev_idx in arrivals[t]:
                 if test_labels[rev_idx] == 1:
                     r_rev = float(1.0 - test_probs[rev_idx])
                     err_master = 0.0 if in_set_1[rev_idx] else 1.0
@@ -666,7 +682,7 @@ class DARCPIDController(BaseConformalController):
                 u_drift = 0.0
             drift_sum_abs += abs(u_drift)
 
-            if self.b_inflight > 0.0 and delay > 0 and len(pending_probs) > 0:
+            if self.b_inflight > 0.0 and tau_max > 0 and len(pending_probs) > 0:
                 expected_baseline = max(cal_prev * len(pending_probs), 1e-3)
                 surge_ratio = (pending_sum - expected_baseline) / max(expected_baseline, 0.25)
                 u_inflight = float(self.b_inflight * max(0.0, np.tanh(0.5 * surge_ratio)))
@@ -696,8 +712,8 @@ class DARCPIDController(BaseConformalController):
             in_set_1[t] = (1.0 - p_t) <= q1
             in_set_0[t] = p_t <= q0
 
-            if delay > 0:
-                if len(pending_probs) == delay:
+            if tau_max > 0:
+                if len(pending_probs) == tau_max:
                     pending_sum -= pending_probs[0]
                 pending_probs.append(p_t)
                 pending_sum += p_t
@@ -705,7 +721,7 @@ class DARCPIDController(BaseConformalController):
         return ConformalResult(
             name=self.name,
             alpha_target=alpha,
-            delay=delay,
+            delay=tau_max,
             in_set_1=in_set_1,
             in_set_0=in_set_0,
             zone=_zones_from_sets(in_set_0, in_set_1),
@@ -725,6 +741,166 @@ class DARCPIDController(BaseConformalController):
         )
 
 
+class InterleavedDelayACIController(BaseConformalController):
+    """Interleaved Delayed-Feedback Minority ACI (2025 delayed-ACI decomposition into tau+1 interleaved threads)."""
+
+    def __init__(self, gamma: float = 0.05, window: int = 250):
+        self.gamma = gamma
+        self.window = window
+        self.name = "Interleaved-Delay-ACI"
+
+    def run_stream(
+        self,
+        cal_probs: np.ndarray,
+        cal_labels: np.ndarray,
+        test_probs: np.ndarray,
+        test_labels: np.ndarray,
+        alpha: float = 0.10,
+        alpha0: float = 0.15,
+        delay: int = 0,
+    ) -> ConformalResult:
+        T = len(test_probs)
+        m_threads = max(int(delay) + 1, 1)
+        pos_q = _CachedQuantileBuffer(1.0 - cal_probs[cal_labels == 1], maxlen=self.window, rho=1.0, refresh_every=1)
+        neg_q = _CachedQuantileBuffer(cal_probs[cal_labels == 0], maxlen=400, rho=1.0, refresh_every=16)
+
+        alphas_thr = np.full(m_threads, float(alpha), dtype=np.float64)
+        alpha0_t = float(alpha0)
+        in_set_1 = np.zeros(T, dtype=bool)
+        in_set_0 = np.zeros(T, dtype=bool)
+        q1_trace = np.zeros(T, dtype=np.float64)
+        q0_trace = np.zeros(T, dtype=np.float64)
+        alpha1_trace = np.zeros(T, dtype=np.float64)
+
+        for t in range(T):
+            rev_idx = t - delay - 1
+            if rev_idx >= 0:
+                if test_labels[rev_idx] == 1:
+                    err1 = 0.0 if in_set_1[rev_idx] else 1.0
+                    slot = rev_idx % m_threads
+                    alphas_thr[slot] = alphas_thr[slot] + self.gamma * (alpha - err1)
+                    pos_q.append(float(1.0 - test_probs[rev_idx]))
+                else:
+                    err0 = 0.0 if in_set_0[rev_idx] else 1.0
+                    alpha0_t = alpha0_t + 0.02 * (alpha0 - err0)
+                    neg_q.append(float(test_probs[rev_idx]))
+
+            slot_now = t % m_threads
+            a1 = float(alphas_thr[slot_now])
+            alpha1_trace[t] = a1
+            q1 = 1.0 if a1 <= 0.0 else (-1e-9 if a1 >= 1.0 else pos_q.quantile(1.0 - a1))
+            q0 = 1.0 if alpha0_t <= 0.0 else (-1e-9 if alpha0_t >= 1.0 else neg_q.quantile(1.0 - alpha0_t))
+            q1_trace[t] = q1
+            q0_trace[t] = q0
+            in_set_1[t] = (1.0 - test_probs[t]) <= q1
+            in_set_0[t] = test_probs[t] <= q0
+
+        return ConformalResult(
+            name=self.name,
+            alpha_target=alpha,
+            delay=delay,
+            in_set_1=in_set_1,
+            in_set_0=in_set_0,
+            zone=_zones_from_sets(in_set_0, in_set_1),
+            q1_trace=q1_trace,
+            q0_trace=q0_trace,
+            alpha1_trace=alpha1_trace,
+        )
+
+
+class AgACIMinorityController(BaseConformalController):
+    """BOA/Exponentially Aggregated Online ACI (Zaffran et al. 2022 style) adapted to minority class."""
+
+    def __init__(
+        self,
+        gammas: Sequence[float] = (0.005, 0.02, 0.05, 0.10, 0.20),
+        window: int = 250,
+    ):
+        self.gammas = tuple(gammas)
+        self.window = window
+        self.name = "AgACI-Minority"
+
+    def run_stream(
+        self,
+        cal_probs: np.ndarray,
+        cal_labels: np.ndarray,
+        test_probs: np.ndarray,
+        test_labels: np.ndarray,
+        alpha: float = 0.10,
+        alpha0: float = 0.15,
+        delay: int = 0,
+    ) -> ConformalResult:
+        T = len(test_probs)
+        K = len(self.gammas)
+        pos_q = _CachedQuantileBuffer(1.0 - cal_probs[cal_labels == 1], maxlen=self.window, rho=1.0, refresh_every=1)
+        neg_q = _CachedQuantileBuffer(cal_probs[cal_labels == 0], maxlen=400, rho=1.0, refresh_every=16)
+
+        alphas_k = np.full(K, float(alpha), dtype=np.float64)
+        cum_regret = np.zeros(K, dtype=np.float64)
+        cum_sq = np.full(K, 1e-4, dtype=np.float64)
+        q_hist_k = np.zeros((T, K), dtype=np.float64)
+        q_agg_hist = np.zeros(T, dtype=np.float64)
+        alpha0_t = float(alpha0)
+
+        in_set_1 = np.zeros(T, dtype=bool)
+        in_set_0 = np.zeros(T, dtype=bool)
+        q1_trace = np.zeros(T, dtype=np.float64)
+        q0_trace = np.zeros(T, dtype=np.float64)
+        alpha1_trace = np.zeros(T, dtype=np.float64)
+
+        for t in range(T):
+            rev_idx = t - delay - 1
+            if rev_idx >= 0:
+                if test_labels[rev_idx] == 1:
+                    r_rev = float(1.0 - test_probs[rev_idx])
+                    l_agg = _pinball_loss(q_agg_hist[rev_idx], r_rev, alpha)
+                    for k, g in enumerate(self.gammas):
+                        lk = _pinball_loss(q_hist_k[rev_idx, k], r_rev, alpha)
+                        reg = l_agg - lk
+                        cum_regret[k] += reg
+                        cum_sq[k] += reg * reg
+                        err_k = 0.0 if r_rev <= q_hist_k[rev_idx, k] else 1.0
+                        alphas_k[k] = alphas_k[k] + g * (alpha - err_k)
+                    pos_q.append(r_rev)
+                else:
+                    err0 = 0.0 if in_set_0[rev_idx] else 1.0
+                    alpha0_t = alpha0_t + 0.02 * (alpha0 - err0)
+                    neg_q.append(float(test_probs[rev_idx]))
+
+            # BOA second-order adaptive weights
+            etas = np.sqrt(np.log(max(K, 2)) / cum_sq)
+            logits_w = np.clip(etas * cum_regret, -20.0, 20.0)
+            w = np.exp(logits_w - np.max(logits_w))
+            w = w / max(float(np.sum(w)), 1e-12)
+
+            q_cand = np.zeros(K, dtype=np.float64)
+            for k in range(K):
+                ak = alphas_k[k]
+                q_cand[k] = 1.0 if ak <= 0.0 else (-1e-9 if ak >= 1.0 else pos_q.quantile(1.0 - ak))
+            q_hist_k[t] = q_cand
+
+            q1 = float(np.dot(w, q_cand))
+            q_agg_hist[t] = q1
+            q0 = 1.0 if alpha0_t <= 0.0 else (-1e-9 if alpha0_t >= 1.0 else neg_q.quantile(1.0 - alpha0_t))
+            alpha1_trace[t] = float(np.dot(w, alphas_k))
+            q1_trace[t] = q1
+            q0_trace[t] = q0
+            in_set_1[t] = (1.0 - test_probs[t]) <= q1
+            in_set_0[t] = test_probs[t] <= q0
+
+        return ConformalResult(
+            name=self.name,
+            alpha_target=alpha,
+            delay=delay,
+            in_set_1=in_set_1,
+            in_set_0=in_set_0,
+            zone=_zones_from_sets(in_set_0, in_set_1),
+            q1_trace=q1_trace,
+            q0_trace=q0_trace,
+            alpha1_trace=alpha1_trace,
+        )
+
+
 def build_all_controllers(include_ablations: bool = True) -> List[BaseConformalController]:
     ctrls: List[BaseConformalController] = [
         UncalibratedThresholdController(threshold=0.5, name="Uncalibrated-0.5"),
@@ -734,6 +910,8 @@ def build_all_controllers(include_ablations: bool = True) -> List[BaseConformalC
         MarginalACIController(gamma=0.02),
         ConformalPIDController(lr=0.02, ki=0.05),
         MinorityACIController(gamma=0.05),
+        InterleavedDelayACIController(gamma=0.05),
+        AgACIMinorityController(),
         DtACIMinorityController(),
         DARCPIDController(name="DARC-PID (Ours)"),
     ]
