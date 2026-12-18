@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Dict, List, Tuple
 
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
+
+warnings.filterwarnings("ignore", category=UserWarning)
 
 
 def _fit_platt_calibrator(raw_probs: np.ndarray, y_val: np.ndarray) -> LogisticRegression:
