@@ -97,11 +97,11 @@ def _fuse_tabular_and_deep(
     model_summary: Dict[str, Dict[str, Dict[str, float]]] = {}
     all_pairs = []
     for k in tab_npz.files:
-        if k.endswith("_test"):
+        if k.endswith("_test") and k != "y_test":
             mname = k[:-5].replace("_", "-")
             all_pairs.append((mname, tab_npz[k][:n_seeds]))
     for k in deep_npz.files:
-        if k.endswith("_test"):
+        if k.endswith("_test") and k != "y_test":
             mname = k[:-5].replace("_", "-")
             all_pairs.append((mname, deep_npz[k][:n_seeds]))
     all_pairs.append(("RareShift-Fusion (Tab+Deep)", fus_test))
