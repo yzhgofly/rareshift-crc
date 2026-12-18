@@ -10,3 +10,11 @@ kaggle_phase12/
 *.npz
 *.parquet
 .DS_Store
+*.tar.gz
+pdf_preview/
+*.log
+*.aux
+*.blg
+*.bbl
+*.out
+out_phase*/oot_*
