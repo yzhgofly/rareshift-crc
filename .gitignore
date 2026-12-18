@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+data_cache/
+out_phase12/
+out_phase3/
+out_phase4/
+kaggle_phase12/
+*.npz
+*.parquet
+.DS_Store
